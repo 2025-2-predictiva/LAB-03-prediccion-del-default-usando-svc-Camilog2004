@@ -95,3 +95,141 @@
 # {'type': 'cm_matrix', 'dataset': 'train', 'true_0': {"predicted_0": 15562, "predicte_1": 666}, 'true_1': {"predicted_0": 3333, "predicted_1": 1444}}
 # {'type': 'cm_matrix', 'dataset': 'test', 'true_0': {"predicted_0": 15562, "predicte_1": 650}, 'true_1': {"predicted_0": 2490, "predicted_1": 1420}}
 #
+
+import pandas as pd
+import numpy as np
+import os
+import gzip
+import pickle
+import json
+
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.decomposition import PCA
+from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.svm import SVC
+from sklearn.model_selection import GridSearchCV
+from sklearn.metrics import (
+    precision_score, balanced_accuracy_score,
+    recall_score, f1_score, confusion_matrix
+)
+
+train_file = "files/input/train_data.csv.zip"
+test_file = "files/input/test_data.csv.zip"
+
+df_tr = pd.read_csv(train_file, compression="zip")
+df_te = pd.read_csv(test_file, compression="zip")
+
+def depurar_dataframe(data):
+    datos = data.copy()
+
+    
+    if "default payment next month" in datos.columns:
+        datos.rename(columns={"default payment next month": "default"}, inplace=True)
+
+    if "ID" in datos.columns:
+        datos.drop(columns=["ID"], inplace=True)
+
+   
+    datos["EDUCATION"] = datos["EDUCATION"].apply(lambda n: 4 if n > 4 else n)
+
+    
+    datos["EDUCATION"] = datos["EDUCATION"].replace({0: np.nan})
+    datos["MARRIAGE"] = datos["MARRIAGE"].replace({0: np.nan})
+
+    datos = datos.dropna()
+
+    return datos
+
+
+df_tr = depurar_dataframe(df_tr)
+df_te = depurar_dataframe(df_te)
+
+X_train = df_tr.drop(columns=["default"])
+y_train = df_tr["default"]
+
+X_test = df_te.drop(columns=["default"])
+y_test = df_te["default"]
+
+cat_cols = ["SEX", "EDUCATION", "MARRIAGE"]
+num_cols = [c for c in X_train.columns if c not in cat_cols]
+
+pre_etapa = ColumnTransformer(
+    transformers=[
+        ("cat_atr", OneHotEncoder(sparse_output=False, handle_unknown="ignore"), cat_cols),
+        ("num_atr", StandardScaler(), num_cols),
+    ]
+)
+
+pipeline_modelo = Pipeline(steps=[
+    ("preprocesado", pre_etapa),
+    ("reduccion", PCA(n_components=None)),
+    ("kbest", SelectKBest(score_func=f_classif)),
+    ("clasificador", SVC(random_state=11))
+])
+
+
+parametros = {
+    "reduccion__n_components": [None],
+    "kbest__k": [10, 15, 20, 25],
+    "clasificador__C": [0.1, 1, 5],
+    "clasificador__gamma": ["scale", "auto", 0.01, 0.1, 1],
+    "clasificador__kernel": ["rbf"]
+}
+
+buscador = GridSearchCV(
+    pipeline_modelo,
+    parametros,
+    scoring="balanced_accuracy",
+    cv=10,
+    n_jobs=-1
+)
+
+buscador.fit(X_train, y_train)
+
+os.makedirs("files/models", exist_ok=True)
+
+with gzip.open("files/models/model.pkl.gz", "wb") as f:
+    pickle.dump(buscador, f)
+
+
+def crear_dict_metricas(y_true, y_pred, tipo):
+    return {
+        "type": "metrics",
+        "dataset": tipo,
+        "precision": float(precision_score(y_true, y_pred)),
+        "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
+        "recall": float(recall_score(y_true, y_pred)),
+        "f1_score": float(f1_score(y_true, y_pred))
+    }
+
+
+def dict_confusion(y_true, y_pred, tipo):
+    cm = confusion_matrix(y_true, y_pred)
+    return {
+        "type": "cm_matrix",
+        "dataset": tipo,
+        "true_0": {"predicted_0": int(cm[0, 0]), "predicted_1": int(cm[0, 1])},
+        "true_1": {"predicted_0": int(cm[1, 0]), "predicted_1": int(cm[1, 1])},
+    }
+
+
+pred_train = buscador.predict(X_train)
+pred_test = buscador.predict(X_test)
+
+met_tr = crear_dict_metricas(y_train, pred_train, "train")
+met_te = crear_dict_metricas(y_test, pred_test, "test")
+
+cm_tr = dict_confusion(y_train, pred_train, "train")
+cm_te = dict_confusion(y_test, pred_test, "test")
+
+
+os.makedirs("files/output", exist_ok=True)
+
+with open("files/output/metrics.json", "w", encoding="utf-8") as fw:
+    fw.write(json.dumps(met_tr) + "\n")
+    fw.write(json.dumps(met_te) + "\n")
+    fw.write(json.dumps(cm_tr) + "\n")
+    fw.write(json.dumps(cm_te) + "\n")
+
